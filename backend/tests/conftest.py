@@ -115,7 +115,7 @@ class SyncASGITestClient:
 
 
 @pytest.fixture(autouse=True)
-def _stub_supabase_singletons():
+def _stub_supabase_singletons(monkeypatch):
     """Install a MagicMock as the module-level Supabase singleton.
 
     Routers import ``get_service_supabase`` (and its tenant-scoped
@@ -126,17 +126,18 @@ def _stub_supabase_singletons():
     touching ``supabase.create_client``. The deprecated ``get_supabase``
     alias is still defined in ``backend.models.database`` as a safety
     net but has no active call sites as of 2026-04-09.
+
+    Own the assignment on pytest's shared ``monkeypatch`` fixture. A
+    direct write plus ``finally`` runs before ``monkeypatch.undo()``, so a
+    test that also patches ``_service_client`` (prospecting's
+    ``_wire_fake_db``) leaves its observed MagicMock installed. Stacking
+    this fixture's patch first makes undo restore that later patch and
+    then the exact pre-fixture object.
     """
     mock = MagicMock()
-    prev_service = _db_module._service_client
-    prev_public = _db_module._public_client
-    _db_module._service_client = mock
-    _db_module._public_client = mock
-    try:
-        yield mock
-    finally:
-        _db_module._service_client = prev_service
-        _db_module._public_client = prev_public
+    monkeypatch.setattr(_db_module, "_service_client", mock)
+    monkeypatch.setattr(_db_module, "_public_client", mock)
+    yield mock
 
 
 @pytest.fixture()
