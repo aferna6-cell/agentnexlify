@@ -172,20 +172,21 @@ def test_campaign_send_plans_share_marketing_source_of_truth():
 
 
 def test_buy_usage_has_block_demo_role_guard():
-    """POST /buy-usage must block demo users from reaching $24.99 Stripe checkout."""
-    from backend.routers.billing_usage import router
+    """POST /api/v1/billing/buy-usage must block demo users from reaching $24.99 Stripe checkout."""
     from backend.dependencies import block_demo_role
+    from backend.main import app
+    from backend.route_introspection import iter_routes
 
     buy_usage_route = next(
-        r
-        for r in router.routes
-        if getattr(r, "path", None) == "/buy-usage"
-        and "POST" in getattr(r, "methods", set())
+        route
+        for path, route in iter_routes(app)
+        if path == "/api/v1/billing/buy-usage"
+        and "POST" in (getattr(route, "methods", None) or set())
     )
     dep_callables = [d.dependency for d in buy_usage_route.dependencies]
     assert (
         block_demo_role in dep_callables
-    ), "block_demo_role missing from POST /buy-usage — demo users can reach Stripe checkout"
+    ), "block_demo_role missing from POST /api/v1/billing/buy-usage — demo users can reach Stripe checkout"
 
 
 def test_appointment_briefs_router_carries_full_guard_stack():

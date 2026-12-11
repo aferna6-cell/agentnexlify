@@ -1363,6 +1363,7 @@ def test_prospecting_router_registered_in_main_app():
     Contract flipped from not-registered to registered at integration time —
     see plans/nexlify-capabilities-roadmap_plan.md Phase 5."""
     from backend.main import app as main_app
+    from backend.route_introspection import route_paths
 
-    paths = {route.path for route in main_app.routes}
+    paths = set(route_paths(main_app))
     assert "/api/v1/prospecting/status" in paths

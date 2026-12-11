@@ -14,8 +14,9 @@ if str(REPO_ROOT) not in sys.path:
 
 def _app_paths():
     from backend.main import app
+    from backend.route_introspection import route_paths
 
-    return {getattr(r, "path", "") for r in app.routes}
+    return set(route_paths(app))
 
 
 def test_insights_routes_registered():
