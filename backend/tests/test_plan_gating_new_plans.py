@@ -175,8 +175,9 @@ def test_buy_usage_has_block_demo_role_guard():
     """POST /api/v1/billing/buy-usage must block demo users from reaching $24.99 Stripe checkout."""
     from backend.dependencies import block_demo_role
     from backend.main import app
-    from backend.route_introspection import iter_routes
+    from backend.route_introspection import iter_routes, route_signatures
 
+    assert ("POST", "/api/v1/billing/buy-usage") in route_signatures(app)
     buy_usage_route = next(
         route
         for path, route in iter_routes(app)
