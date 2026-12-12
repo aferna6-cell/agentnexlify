@@ -12,24 +12,31 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 
-def _app_paths():
+def _app_signatures():
     from backend.main import app
+    from backend.route_introspection import route_signatures
 
-    return {getattr(r, "path", "") for r in app.routes}
+    return route_signatures(app)
 
 
 def test_insights_routes_registered():
-    paths = _app_paths()
-    assert "/api/v1/insights/{tenant_id}/daily-focus" in paths
-    assert "/api/v1/insights/{tenant_id}/response-score" in paths
+    signatures = _app_signatures()
+    assert ("GET", "/api/v1/insights/{tenant_id}/daily-focus") in signatures
+    assert ("GET", "/api/v1/insights/{tenant_id}/response-score") in signatures
 
 
 def test_appointment_brief_routes_registered():
-    paths = _app_paths()
-    assert "/api/v1/appointments/{tenant_id}/{appointment_id}/brief" in paths
-    assert "/api/v1/appointments/{tenant_id}/{appointment_id}/follow-up-draft" in paths
+    signatures = _app_signatures()
+    assert (
+        "POST",
+        "/api/v1/appointments/{tenant_id}/{appointment_id}/brief",
+    ) in signatures
+    assert (
+        "POST",
+        "/api/v1/appointments/{tenant_id}/{appointment_id}/follow-up-draft",
+    ) in signatures
 
 
 def test_billing_ai_usage_route_registered():
-    paths = _app_paths()
-    assert "/api/v1/billing/ai-usage" in paths
+    signatures = _app_signatures()
+    assert ("GET", "/api/v1/billing/ai-usage") in signatures
