@@ -107,6 +107,211 @@ js_coverage() {
   fi
 }
 
+# Backend floor is cryptography>=50.0.2,<51. The off-site backup pin is
+# cryptography>=42,<46. Those ranges cannot share an interpreter.
+assert_backend_cryptography() {
+  python - <<'PY'
+import importlib.metadata
+import sys
+
+FLOOR = (50, 0, 2)
+CEILING = (51,)
+
+
+def parse_version(value):
+    numbers = []
+    for part in value.split("."):
+        digits = []
+        for char in part:
+            if char.isdigit():
+                digits.append(char)
+            else:
+                break
+        if not digits:
+            break
+        numbers.append(int("".join(digits)))
+    if not numbers:
+        print(f"ERROR: cryptography version {value!r} is not numeric", file=sys.stderr)
+        raise SystemExit(1)
+    return tuple(numbers)
+
+
+def compare(left, right):
+    width = max(len(left), len(right))
+    left = left + (0,) * (width - len(left))
+    right = right + (0,) * (width - len(right))
+    if left < right:
+        return -1
+    if left > right:
+        return 1
+    return 0
+
+
+try:
+    raw = importlib.metadata.version("cryptography")
+except importlib.metadata.PackageNotFoundError:
+    print("ERROR: cryptography is not installed in the backend interpreter", file=sys.stderr)
+    raise SystemExit(1)
+
+version = parse_version(raw)
+if compare(version, FLOOR) < 0 or compare(version, CEILING) >= 0:
+    print(
+        f"ERROR: backend cryptography {raw} does not satisfy >=50.0.2,<51",
+        file=sys.stderr,
+    )
+    raise SystemExit(1)
+print(f"backend cryptography {raw} satisfies >=50.0.2,<51 ({sys.executable})")
+PY
+}
+
+assert_backup_cryptography() {
+  local venv_python="$1"
+  "$venv_python" - <<'PY'
+import importlib.metadata
+import re
+import sys
+from pathlib import Path
+
+
+def parse_version(value):
+    numbers = []
+    for part in value.split("."):
+        digits = []
+        for char in part:
+            if char.isdigit():
+                digits.append(char)
+            else:
+                break
+        if not digits:
+            break
+        numbers.append(int("".join(digits)))
+    if not numbers:
+        print(f"ERROR: cryptography version {value!r} is not numeric", file=sys.stderr)
+        raise SystemExit(1)
+    return tuple(numbers)
+
+
+def compare(left, right):
+    width = max(len(left), len(right))
+    left = left + (0,) * (width - len(left))
+    right = right + (0,) * (width - len(right))
+    if left < right:
+        return -1
+    if left > right:
+        return 1
+    return 0
+
+
+requirement = None
+for line in Path("ops/db-backup/requirements.txt").read_text(encoding="utf-8").splitlines():
+    stripped = line.strip()
+    if stripped.startswith("cryptography"):
+        requirement = stripped
+        break
+match = None
+if requirement is not None:
+    match = re.fullmatch(r"cryptography>=([0-9]+(?:\.[0-9]+)*),<([0-9]+(?:\.[0-9]+)*)", requirement)
+if match is None:
+    print("ERROR: ops/db-backup/requirements.txt has no cryptography>=X,<Y pin", file=sys.stderr)
+    raise SystemExit(1)
+
+try:
+    raw = importlib.metadata.version("cryptography")
+except importlib.metadata.PackageNotFoundError:
+    print("ERROR: cryptography is not installed in the backup interpreter", file=sys.stderr)
+    raise SystemExit(1)
+
+version = parse_version(raw)
+floor = parse_version(match.group(1))
+ceiling = parse_version(match.group(2))
+if compare(version, floor) < 0 or compare(version, ceiling) >= 0:
+    print(
+        f"ERROR: backup cryptography {raw} does not satisfy {requirement}",
+        file=sys.stderr,
+    )
+    raise SystemExit(1)
+print(f"backup cryptography {raw} satisfies {requirement} ({sys.executable})")
+PY
+}
+
+backup_venv_python() {
+  local venv_dir="$1"
+  if [ -x "$venv_dir/Scripts/python.exe" ]; then
+    printf '%s\n' "$venv_dir/Scripts/python.exe"
+    return 0
+  fi
+  if [ -x "$venv_dir/bin/python" ]; then
+    printf '%s\n' "$venv_dir/bin/python"
+    return 0
+  fi
+  echo "ERROR: isolated backup venv is missing Scripts/python.exe and bin/python: $venv_dir" >&2
+  return 1
+}
+
+cleanup_backup_venv() {
+  local venv_dir="$1"
+  if [ -n "$venv_dir" ] && [ -d "$venv_dir" ]; then
+    rm -rf "$venv_dir"
+    return $?
+  fi
+  return 0
+}
+
+run_isolated_offsite_backup_tests() {
+  local venv_dir=""
+  local venv_python=""
+  local status=0
+  local rm_status=0
+  local crypto_status=0
+
+  assert_backend_cryptography || return $?
+
+  venv_dir="$(python -c 'import tempfile; print(tempfile.mkdtemp(prefix="agentnexlify-backup-tests-"))')" || return $?
+  if [ -z "$venv_dir" ] || [ ! -d "$venv_dir" ]; then
+    echo "ERROR: backup isolation did not create a native temporary directory" >&2
+    return 1
+  fi
+
+  python -m venv "$venv_dir" || status=$?
+  if [ "$status" -eq 0 ]; then
+    venv_python="$(backup_venv_python "$venv_dir")" || status=$?
+  fi
+  if [ "$status" -eq 0 ]; then
+    "$venv_python" -m pip install -q -r "ops/db-backup/requirements.txt" pytest pytest-asyncio pytest-timeout || status=$?
+  fi
+  if [ "$status" -eq 0 ]; then
+    assert_backup_cryptography "$venv_python" || status=$?
+  fi
+  if [ "$status" -eq 0 ]; then
+    # tests/conftest.py imports the backend app, which cannot share this pin.
+    "$venv_python" -m pytest "tests/test_postgres_offsite_backup.py" -q --noconftest || status=$?
+  fi
+
+  cleanup_backup_venv "$venv_dir" || rm_status=$?
+  assert_backend_cryptography || crypto_status=$?
+  if [ "$status" -ne 0 ]; then
+    return "$status"
+  fi
+  if [ "$rm_status" -ne 0 ]; then
+    return "$rm_status"
+  fi
+  return "$crypto_status"
+}
+
+run_backend_tests_with_coverage() {
+  local status=0
+  local crypto_status=0
+  assert_backend_cryptography || return $?
+  python -m pytest backend/tests/ tests/ --ignore=tests/test_postgres_offsite_backup.py -q --cov=backend --cov-report=xml:coverage-python.xml || status=$?
+  assert_backend_cryptography || crypto_status=$?
+  if [ "$status" -ne 0 ]; then
+    return "$status"
+  fi
+  return "$crypto_status"
+}
+
+# Sourcing this file loads the gate functions without launching the suite.
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
 run_gate "diff hygiene (git diff --check)" 1 git diff --check "$COMPARE_REF" HEAD
 run_gate "dangerous patterns" 1 dangerous_patterns
 run_gate "agent system guardrails" 1 python scripts/check_agent_system.py
@@ -126,7 +331,10 @@ run_gate "managed agents preflight" 1 python scripts/managed_agents/preflight.py
 # webhook, …) was covered by CI but NOT by the local gate that is supposed to
 # stand in for it while Actions are dark. That is the parity gap most likely
 # to let a real regression through.
-run_gate "backend tests + coverage" 1 sh -c "python -m pip install -q -r ops/db-backup/requirements.txt && python -m pytest backend/tests/ tests/ -q --cov=backend --cov-report=xml:coverage-python.xml"
+# tests/test_postgres_offsite_backup.py is the one root node run in the
+# isolated backup interpreter above. Every other collected node stays here.
+run_gate "off-site backup tests (isolated)" 1 run_isolated_offsite_backup_tests
+run_gate "backend tests + coverage" 1 run_backend_tests_with_coverage
 run_gate "key vault 100% coverage" 1 python -m pytest backend/tests/test_integration_key_vault.py -q \
   --cov=backend.services.integration_key_vault --cov-branch --cov-fail-under=100
 run_gate "JS coverage (when JS changed)" 1 js_coverage
@@ -167,3 +375,4 @@ if [ "${#FAIL[@]}" -gt 0 ]; then
   exit 1
 fi
 echo "RESULT: PASS (${#PASS[@]} required gates green)"
+fi
