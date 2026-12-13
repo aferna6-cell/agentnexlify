@@ -257,18 +257,54 @@ cleanup_backup_venv() {
   return 0
 }
 
-# pg_dump --version and shutil.which("age") are host lookups. A command shim
-# satisfies them on Windows and Linux without a system Postgres or age install.
+# pg_dump --version must succeed. age must be discoverable and must not run.
+# Native Windows CreateProcess does not execute .bat/.cmd for an extensionless
+# argv, so the Windows files are real console-launcher executables.
 prepare_backup_command_shims() {
   local shim_dir="$1"
+  local venv_python="$2"
   mkdir -p "$shim_dir" || return $?
-  printf '%s\n' '#!/bin/sh' 'exit 0' > "$shim_dir/pg_dump" || return $?
-  printf '%s\n' '#!/bin/sh' 'exit 0' > "$shim_dir/age" || return $?
+  printf '%s\n' '#!/bin/sh' 'if [ "$#" -eq 1 ] && [ "$1" = "--version" ]; then' 'echo "pg_dump (PostgreSQL) 16.0 shim"' 'exit 0' 'fi' 'exit 1' > "$shim_dir/pg_dump" || return $?
+  printf '%s\n' '#!/bin/sh' 'exit 1' > "$shim_dir/age" || return $?
   chmod +x "$shim_dir/pg_dump" "$shim_dir/age" || return $?
-  printf '%s\n' '@echo off' 'exit /b 0' > "$shim_dir/pg_dump.cmd" || return $?
-  printf '%s\n' '@echo off' 'exit /b 0' > "$shim_dir/age.cmd" || return $?
-  printf '%s\n' '@echo off' 'exit /b 0' > "$shim_dir/pg_dump.bat" || return $?
-  printf '%s\n' '@echo off' 'exit /b 0' > "$shim_dir/age.bat" || return $?
+  "$venv_python" - "$shim_dir" << 'PY' || return $?
+import pathlib
+import platform
+import struct
+import sys
+import zipfile
+from io import BytesIO
+
+from pip._vendor.distlib.scripts import enquote_executable
+import pip._vendor.distlib as distlib
+
+shim_dir = pathlib.Path(sys.argv[1])
+bits = "64" if struct.calcsize("P") == 8 else "32"
+machine = platform.machine().lower()
+arm = "-arm" if machine in {"arm64", "aarch64"} else ""
+launcher_name = "t%s%s.exe" % (bits, arm)
+launcher_path = pathlib.Path(distlib.__file__).resolve().parent / launcher_name
+if not launcher_path.is_file():
+    print("ERROR: missing Windows console launcher %s" % launcher_path, file=sys.stderr)
+    raise SystemExit(1)
+launcher = launcher_path.read_bytes()
+executable = enquote_executable(str(pathlib.Path(sys.executable)))
+shebang = b"#!" + executable.encode("utf-8") + b"\n"
+script = b"""import pathlib
+import sys
+name = pathlib.Path(sys.argv[0]).stem.lower()
+if name.startswith("pg_dump") and sys.argv[1:] == ["--version"]:
+    print("pg_dump (PostgreSQL) 16.0 shim")
+    raise SystemExit(0)
+raise SystemExit(1)
+"""
+stream = BytesIO()
+with zipfile.ZipFile(stream, "w") as archive:
+    archive.writestr("__main__.py", script)
+payload = launcher + shebang + stream.getvalue()
+for stem in ("pg_dump", "age"):
+    (shim_dir / (stem + ".exe")).write_bytes(payload)
+PY
   printf '%s\n' "$shim_dir"
 }
 
@@ -292,19 +328,31 @@ run_isolated_offsite_backup_tests() {
   if [ "$status" -eq 0 ]; then
     venv_python="$(backup_venv_python "$venv_dir")" || status=$?
   fi
+  # PyPI pip ships the distlib console launchers used for the Windows exes.
+  # Debian ensurepip does not.
+  if [ "$status" -eq 0 ]; then
+    "$venv_python" -m pip install -q --upgrade pip || status=$?
+  fi
   # Root tests/conftest.py imports the backend app. Install that stack first,
   # then apply the backup pin so this interpreter ends on cryptography>=42,<46.
+  # pywebpush cannot be installed beside that pin (it requires cryptography>=47).
   if [ "$status" -eq 0 ]; then
-    "$venv_python" -m pip install -q -r "backend/requirements.txt" pytest pytest-asyncio pytest-timeout || status=$?
+    grep -v -E '^[[:space:]]*pywebpush([<=>!~[:space:]]|$)' "backend/requirements.txt" > "$venv_dir/backend-requirements-isolated.txt" || status=$?
+  fi
+  if [ "$status" -eq 0 ]; then
+    "$venv_python" -m pip install -q -r "$venv_dir/backend-requirements-isolated.txt" pytest pytest-asyncio pytest-timeout || status=$?
   fi
   if [ "$status" -eq 0 ]; then
     "$venv_python" -m pip install -q -r "ops/db-backup/requirements.txt" || status=$?
   fi
   if [ "$status" -eq 0 ]; then
+    "$venv_python" -m pip check || status=$?
+  fi
+  if [ "$status" -eq 0 ]; then
     assert_backup_cryptography "$venv_python" || status=$?
   fi
   if [ "$status" -eq 0 ]; then
-    shim_dir="$(prepare_backup_command_shims "$venv_dir/backup-shims")" || status=$?
+    shim_dir="$(prepare_backup_command_shims "$venv_dir/backup-shims" "$venv_python")" || status=$?
   fi
   if [ "$status" -eq 0 ]; then
     PATH="$shim_dir:$PATH" "$venv_python" -m pytest "tests/test_postgres_offsite_backup.py" -q || status=$?
