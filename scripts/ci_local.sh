@@ -257,9 +257,25 @@ cleanup_backup_venv() {
   return 0
 }
 
+# pg_dump --version and shutil.which("age") are host lookups. A command shim
+# satisfies them on Windows and Linux without a system Postgres or age install.
+prepare_backup_command_shims() {
+  local shim_dir="$1"
+  mkdir -p "$shim_dir" || return $?
+  printf '%s\n' '#!/bin/sh' 'exit 0' > "$shim_dir/pg_dump" || return $?
+  printf '%s\n' '#!/bin/sh' 'exit 0' > "$shim_dir/age" || return $?
+  chmod +x "$shim_dir/pg_dump" "$shim_dir/age" || return $?
+  printf '%s\n' '@echo off' 'exit /b 0' > "$shim_dir/pg_dump.cmd" || return $?
+  printf '%s\n' '@echo off' 'exit /b 0' > "$shim_dir/age.cmd" || return $?
+  printf '%s\n' '@echo off' 'exit /b 0' > "$shim_dir/pg_dump.bat" || return $?
+  printf '%s\n' '@echo off' 'exit /b 0' > "$shim_dir/age.bat" || return $?
+  printf '%s\n' "$shim_dir"
+}
+
 run_isolated_offsite_backup_tests() {
   local venv_dir=""
   local venv_python=""
+  local shim_dir=""
   local status=0
   local rm_status=0
   local crypto_status=0
@@ -276,15 +292,22 @@ run_isolated_offsite_backup_tests() {
   if [ "$status" -eq 0 ]; then
     venv_python="$(backup_venv_python "$venv_dir")" || status=$?
   fi
+  # Root tests/conftest.py imports the backend app. Install that stack first,
+  # then apply the backup pin so this interpreter ends on cryptography>=42,<46.
   if [ "$status" -eq 0 ]; then
-    "$venv_python" -m pip install -q -r "ops/db-backup/requirements.txt" pytest pytest-asyncio pytest-timeout || status=$?
+    "$venv_python" -m pip install -q -r "backend/requirements.txt" pytest pytest-asyncio pytest-timeout || status=$?
+  fi
+  if [ "$status" -eq 0 ]; then
+    "$venv_python" -m pip install -q -r "ops/db-backup/requirements.txt" || status=$?
   fi
   if [ "$status" -eq 0 ]; then
     assert_backup_cryptography "$venv_python" || status=$?
   fi
   if [ "$status" -eq 0 ]; then
-    # tests/conftest.py imports the backend app, which cannot share this pin.
-    "$venv_python" -m pytest "tests/test_postgres_offsite_backup.py" -q --noconftest || status=$?
+    shim_dir="$(prepare_backup_command_shims "$venv_dir/backup-shims")" || status=$?
+  fi
+  if [ "$status" -eq 0 ]; then
+    PATH="$shim_dir:$PATH" "$venv_python" -m pytest "tests/test_postgres_offsite_backup.py" -q || status=$?
   fi
 
   cleanup_backup_venv "$venv_dir" || rm_status=$?
