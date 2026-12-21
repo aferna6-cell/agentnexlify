@@ -333,17 +333,11 @@ run_isolated_offsite_backup_tests() {
   if [ "$status" -eq 0 ]; then
     "$venv_python" -m pip install -q --upgrade pip || status=$?
   fi
-  # Root tests/conftest.py imports the backend app. Install that stack first,
-  # then apply the backup pin so this interpreter ends on cryptography>=42,<46.
-  # pywebpush cannot be installed beside that pin (it requires cryptography>=47).
+  # The backup file imports only ops/db-backup modules and built-in pytest
+  # fixtures. Root tests/conftest.py autouse fixtures import backend.main and
+  # are unrelated. --noconftest keeps the same 20 nodes without that import.
   if [ "$status" -eq 0 ]; then
-    grep -v -E '^[[:space:]]*pywebpush([<=>!~[:space:]]|$)' "backend/requirements.txt" > "$venv_dir/backend-requirements-isolated.txt" || status=$?
-  fi
-  if [ "$status" -eq 0 ]; then
-    "$venv_python" -m pip install -q -r "$venv_dir/backend-requirements-isolated.txt" pytest pytest-asyncio pytest-timeout || status=$?
-  fi
-  if [ "$status" -eq 0 ]; then
-    "$venv_python" -m pip install -q -r "ops/db-backup/requirements.txt" || status=$?
+    "$venv_python" -m pip install -q -r "ops/db-backup/requirements.txt" pytest pytest-asyncio pytest-timeout || status=$?
   fi
   if [ "$status" -eq 0 ]; then
     "$venv_python" -m pip check || status=$?
@@ -355,7 +349,11 @@ run_isolated_offsite_backup_tests() {
     shim_dir="$(prepare_backup_command_shims "$venv_dir/backup-shims" "$venv_python")" || status=$?
   fi
   if [ "$status" -eq 0 ]; then
-    PATH="$shim_dir:$PATH" "$venv_python" -m pytest "tests/test_postgres_offsite_backup.py" -q || status=$?
+    env -u SENTRY_DSN -u DATABASE_URL -u RESEND_API_KEY \
+      -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY \
+      -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY \
+      -u http_proxy -u https_proxy -u all_proxy \
+      PATH="$shim_dir:$PATH" "$venv_python" -m pytest "tests/test_postgres_offsite_backup.py" -q --noconftest || status=$?
   fi
 
   cleanup_backup_venv "$venv_dir" || rm_status=$?
